@@ -149,7 +149,8 @@ SlotFlow
 │   └── waynboot-message-consumer   4 个履约幂等消费者 + 交易消费者
 ├── waynboot-payment-channel        微信 / 支付宝 / 易支付渠道适配
 ├── db-init/fulfillment_booking.sql SlotFlow 8 张核心履约表 + 演示门店与排班种子数据
-└── benchmark/                      JMeter 压测脚本与压测执行说明
+├── benchmark/                      JMeter 压测脚本与压测执行说明
+└── slotflow-web/                   Vue 3 + TypeScript + Tailwind v4 现代化三端工作台（顾客H5 / 店员核销台 / 品牌总部后台）
 ```
 
 ---
@@ -178,27 +179,58 @@ SlotFlow
 
 ---
 
-## 七、快速运行与验证
+## 七、快速运行与验证（前端 + 后端完整命令）
 
 ### 环境要求
-- JDK 17（Maven 3.9+）
-- 运行全链路 HTTP 服务时需 MySQL 8、Redis 6+、RabbitMQ（带 `rabbitmq_delayed_message_exchange` 插件）
+- **后端**：JDK 17、Maven 3.9+（全链路联调需 MySQL 8、Redis 6+、RabbitMQ 含延迟交换机插件）
+- **前端**：Node.js 20+（推荐 Node 22/24）
 
-### 一键编译并执行全量单元测试 + 并发压测 + 故障注入验收
+### 1. 一键运行现代化三端前端工作台（开箱即用演示模式 / 实时联调模式）
+
+```bash
+cd slotflow-web
+npm install
+npm run dev
+# 浏览器打开 http://localhost:5173
+# 默认开启「三端联动演示模式」，零中间件即可在浏览器完整演示顾客 H5 / 店员核销 / 总部看板联动；
+# 点击右上角「真实后端 API 模式」并配置 Token，即可直接通过 Vite 代理联调本地 82 / 81 后端接口。
+```
+
+### 2. 一键编译并运行后端全量单测 + 并发压测 + 故障注入验收（271 用例）
 
 ```bash
 # macOS (Homebrew OpenJDK 17)
 JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home mvn test
 
-# 或仅运行 Phase 7 并发压测与故障注入套件
+# 仅运行 Phase 7 并发压测与故障注入套件
 JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
   mvn -pl waynboot-domain-fulfillment -am test \
   -Dtest=FulfillmentConcurrencyBenchmarkTest,FulfillmentFaultInjectionTest \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-### 数据库初始化
-在原有 `waynboot-mall` 基础库上追加执行：
+### 3. 启动全链路后端服务（联调真实 MySQL / Redis / RabbitMQ）
+
 ```bash
+# ① 启动基础设施（若本机已安装 Docker）
+docker compose up -d
+
+# ② 初始化 SlotFlow 履约数据表与演示种子数据
 mysql -u root -p waynboot_mall < db-init/fulfillment_booking.sql
+
+# ③ 先编译安装全部内部模块到本地 Maven 仓库
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home mvn clean install -DskipTests
+
+# ④ 分 3 个终端分别启动三大后端进程：
+# 终端 1：总部后台 + 店员核销端 (http://localhost:81)
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+  mvn -pl waynboot-admin-api spring-boot:run
+
+# 终端 2：顾客 H5 端 API (http://localhost:82)
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+  mvn -pl waynboot-mobile-api spring-boot:run
+
+# 终端 3：RabbitMQ 异步履约与延迟消息消费者 (http://localhost:85)
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+  mvn -pl waynboot-message/waynboot-message-consumer spring-boot:run
 ```
