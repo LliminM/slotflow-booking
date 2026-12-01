@@ -6,6 +6,7 @@ import com.wayn.message.core.constant.MQConstants;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.retry.annotation.Backoff;
 import org.springframework.retry.annotation.Retryable;
@@ -23,6 +24,9 @@ import org.springframework.web.client.RestTemplate;
 public class MobileApiImpl implements MobileApi {
     @Resource
     private RestTemplate restTemplate;
+
+    @Value("${wayn.mobileUrl:http://127.0.0.1:8081}")
+    private String mobileBaseUrl = "http://127.0.0.1:8081";
 
     @Retryable(maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
     @Override
@@ -146,6 +150,34 @@ public class MobileApiImpl implements MobileApi {
         if (jsonObject != null && MQConstants.RESULT_SUCCESS_CODE != jsonObject.getInteger("code")) {
             throw new Exception("调用mobile发送邮件api失败， resp：" + jsonObject);
         }
+    }
+
+    @Retryable(maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    @Override
+    public void fulfillmentRemind(String body) throws Exception {
+        postFulfillmentCallback("/callback/fulfillment/remind", body, "调用mobile履约提醒回调失败");
+    }
+
+    @Retryable(maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    @Override
+    public void fulfillmentNoShow(String body) throws Exception {
+        postFulfillmentCallback("/callback/fulfillment/noshow", body, "调用mobile爽约超时回调失败");
+    }
+
+    @Retryable(maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    @Override
+    public void fulfillmentWaitlistPromote(String body) throws Exception {
+        postFulfillmentCallback("/callback/fulfillment/waitlist/promote", body, "调用mobile候补顺延转正回调失败");
+    }
+
+    private void postFulfillmentCallback(String path, String body, String errorPrefix) throws Exception {
+        String baseUrl = StringUtils.removeEnd(StringUtils.defaultIfBlank(mobileBaseUrl, "http://127.0.0.1:8081"), "/");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        HttpEntity<String> request = new HttpEntity<>(body, headers);
+        ResponseEntity<String> response = restTemplate.postForEntity(baseUrl + path, request, String.class);
+        log.info("fulfillment callback path={} response={}", path, response.getBody());
+        validateResponse(response, body, errorPrefix);
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.wayn.domain.fulfillment.service.impl;
 
+import com.alibaba.fastjson.JSON;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.wayn.domain.api.fulfillment.entity.ShopStore;
 import com.wayn.domain.api.fulfillment.entity.ShopStoreSlot;
@@ -11,12 +12,16 @@ import com.wayn.domain.api.fulfillment.request.SlotAdjustReqVO;
 import com.wayn.domain.api.fulfillment.request.SlotReleaseReqVO;
 import com.wayn.domain.api.fulfillment.request.SlotTemplateSaveReqVO;
 import com.wayn.domain.api.fulfillment.response.SlotReleaseResVO;
+import com.wayn.domain.api.fulfillment.service.IFulfillmentOutboxPublisher;
 import com.wayn.domain.api.fulfillment.service.IStoreSlotAdminService;
+import com.wayn.domain.api.outbox.service.LocalMessageTopics;
 import com.wayn.domain.fulfillment.support.StoreCacheSyncSupport;
+import com.wayn.message.core.constant.MQConstants;
 import com.wayn.util.enums.ReturnCodeEnum;
 import com.wayn.util.exception.BusinessException;
-import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,6 +31,7 @@ import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -34,7 +40,6 @@ import java.util.Objects;
  */
 @Slf4j
 @Service
-@AllArgsConstructor
 public class StoreSlotAdminServiceImpl implements IStoreSlotAdminService {
 
     private static final int MAX_RELEASE_SPAN_DAYS = 31;
@@ -46,6 +51,36 @@ public class StoreSlotAdminServiceImpl implements IStoreSlotAdminService {
     private final ShopStoreSlotTemplateMapper templateMapper;
     private final ShopStoreSlotMapper slotMapper;
     private final StoreCacheSyncSupport storeCacheSyncSupport;
+    private final IFulfillmentOutboxPublisher outboxPublisher;
+
+    @Autowired
+    public StoreSlotAdminServiceImpl(ShopStoreMapper shopStoreMapper,
+                                     ShopStoreSlotTemplateMapper templateMapper,
+                                     ShopStoreSlotMapper slotMapper,
+                                     StoreCacheSyncSupport storeCacheSyncSupport,
+                                     ObjectProvider<IFulfillmentOutboxPublisher> outboxPublisherProvider) {
+        this(shopStoreMapper, templateMapper, slotMapper, storeCacheSyncSupport,
+                outboxPublisherProvider == null ? null : outboxPublisherProvider.getIfAvailable());
+    }
+
+    public StoreSlotAdminServiceImpl(ShopStoreMapper shopStoreMapper,
+                                     ShopStoreSlotTemplateMapper templateMapper,
+                                     ShopStoreSlotMapper slotMapper,
+                                     StoreCacheSyncSupport storeCacheSyncSupport) {
+        this(shopStoreMapper, templateMapper, slotMapper, storeCacheSyncSupport, (IFulfillmentOutboxPublisher) null);
+    }
+
+    StoreSlotAdminServiceImpl(ShopStoreMapper shopStoreMapper,
+                              ShopStoreSlotTemplateMapper templateMapper,
+                              ShopStoreSlotMapper slotMapper,
+                              StoreCacheSyncSupport storeCacheSyncSupport,
+                              IFulfillmentOutboxPublisher outboxPublisher) {
+        this.shopStoreMapper = shopStoreMapper;
+        this.templateMapper = templateMapper;
+        this.slotMapper = slotMapper;
+        this.storeCacheSyncSupport = storeCacheSyncSupport;
+        this.outboxPublisher = outboxPublisher;
+    }
 
     @Override
     public List<ShopStoreSlotTemplate> listTemplates(Long storeId) {
@@ -190,6 +225,7 @@ public class StoreSlotAdminServiceImpl implements IStoreSlotAdminService {
         if (slot == null) {
             throw new BusinessException(ReturnCodeEnum.ERROR, "时段记录不存在");
         }
+        int oldTotal = slot.getTotalCapacity() == null ? 0 : slot.getTotalCapacity();
         int booked = slot.getBookedCount() == null ? 0 : slot.getBookedCount();
         if (reqVO.getTotalCapacity() != null) {
             if (reqVO.getTotalCapacity() < booked) {
@@ -206,6 +242,23 @@ public class StoreSlotAdminServiceImpl implements IStoreSlotAdminService {
         }
         slot.setUpdateTime(new Date());
         slotMapper.updateById(slot);
+
+        // 商家临时加号且时段开放时，写入 Outbox 事件自动触发候补队列顺延转正
+        int addedCapacity = (slot.getTotalCapacity() == null ? 0 : slot.getTotalCapacity()) - oldTotal;
+        if (outboxPublisher != null && Objects.equals(slot.getStatus(), 1) && addedCapacity > 0) {
+            for (int i = 0; i < addedCapacity; i++) {
+                String msgKey = "WAITLIST_PROMOTE:ADJUST:" + slot.getId() + ":" + System.currentTimeMillis() + ":" + i;
+                outboxPublisher.saveOutboxMessage(
+                        msgKey,
+                        LocalMessageTopics.RESERVATION_WAITLIST_PROMOTE,
+                        String.valueOf(slot.getId()),
+                        MQConstants.FULFILLMENT_DIRECT_EXCHANGE,
+                        MQConstants.FULFILLMENT_WAITLIST_ROUTING,
+                        JSON.toJSONString(Map.of("slotId", slot.getId(), "storeId", slot.getStoreId(),
+                                "triggerType", "ADMIN_ADD_CAPACITY")),
+                        0);
+            }
+        }
 
         storeCacheSyncSupport.syncSlotRemainCounter(slot);
         storeCacheSyncSupport.evictStoreDateSlotsStaticCache(slot.getStoreId(), slot.getSlotDate());

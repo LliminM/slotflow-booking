@@ -23,4 +23,13 @@ public interface MobileApi {
 
     @Retryable(value = Exception.class, maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
     void sendEmail(String body) throws Exception;
+
+    @Retryable(value = Exception.class, maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    void fulfillmentRemind(String body) throws Exception;
+
+    @Retryable(value = Exception.class, maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    void fulfillmentNoShow(String body) throws Exception;
+
+    @Retryable(value = Exception.class, maxAttempts = 3, backoff = @Backoff(delay = 2000L, multiplier = 1.5))
+    void fulfillmentWaitlistPromote(String body) throws Exception;
 }
