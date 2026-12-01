@@ -27,4 +27,18 @@ public class MQConstants {
     public static final String DL_QUEUE = "dl-queue";
     public static final String DL_ROUTING_KEY = "dl-routing-key";
 
+    // === SlotFlow 到店履约异步消息队列 ===
+    public static final String FULFILLMENT_DIRECT_EXCHANGE = "fulfillment_direct_exchange";
+    public static final String FULFILLMENT_REMIND_QUEUE = "fulfillment_remind_queue";
+    public static final String FULFILLMENT_REMIND_ROUTING = "fulfillment_remind_routing";
+
+    public static final String FULFILLMENT_WAITLIST_QUEUE = "fulfillment_waitlist_queue";
+    public static final String FULFILLMENT_WAITLIST_ROUTING = "fulfillment_waitlist_routing";
+
+    public static final String FULFILLMENT_NOSHOW_DELAY_QUEUE = "fulfillment_noshow_delay_queue";
+    public static final String FULFILLMENT_NOSHOW_DELAY_ROUTING = "fulfillment_noshow_delay_routing";
+
+    public static final String FULFILLMENT_PRE_REMIND_DELAY_QUEUE = "fulfillment_pre_remind_delay_queue";
+    public static final String FULFILLMENT_PRE_REMIND_DELAY_ROUTING = "fulfillment_pre_remind_delay_routing";
+
 }

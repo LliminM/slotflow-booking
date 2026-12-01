@@ -44,6 +44,7 @@ public class MobileSaTokenConfiguration implements WebMvcConfigurer {
             "/cart/goodsCount",
             "/diamond/**",
             "/coupon/list",
+            "/fulfillment/stores/**",
             "/wx/jsSdkInit",
             "wx/jsSdkInit",
             "/upload/**",
