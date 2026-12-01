@@ -2,6 +2,7 @@ package com.wayn.domain.trade.support.payment;
 
 import com.alibaba.fastjson.JSON;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.wayn.domain.api.fulfillment.service.IPackageEntitlementIssueService;
 import com.wayn.domain.api.goods.service.IGoodsService;
 import com.wayn.domain.api.outbox.entity.LocalMessage;
 import com.wayn.domain.api.outbox.service.LocalMessageTopics;
@@ -12,8 +13,9 @@ import com.wayn.domain.trade.outbox.LocalMessageCreateCommand;
 import com.wayn.domain.trade.outbox.LocalMessageHandler;
 import com.wayn.domain.trade.outbox.LocalMessageService;
 import com.wayn.domain.trade.support.seckill.SeckillInventoryConfirmSupport;
-import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -22,11 +24,11 @@ import java.util.Objects;
 
 /**
  * 支付成功后的后置动作支撑服务。
- * 支付回调事务内只写本地消息，冻结库存确认和虚拟销量更新由本地消息 relay 重试执行，避免支付成功后置副作用丢失。
+ * 支付回调事务内只写本地消息，冻结库存确认、到店套餐权益异步幂等发放和虚拟销量更新由本地消息 relay 重试执行，
+ * 避免支付成功后置副作用丢失。
  */
 @Slf4j
 @Service
-@AllArgsConstructor
 public class PaymentPostActionSupport implements LocalMessageHandler {
 
     private static final String ORDER_PAID_POST_ACTION_KEY_PREFIX = "ORDER_PAID_POST_ACTION:";
@@ -37,6 +39,42 @@ public class PaymentPostActionSupport implements LocalMessageHandler {
     private final LocalMessageService localMessageService;
     private final OrderStockSupport orderStockSupport;
     private final SeckillInventoryConfirmSupport seckillInventoryConfirmSupport;
+    private final IPackageEntitlementIssueService packageEntitlementIssueService;
+
+    @Autowired
+    public PaymentPostActionSupport(IOrderGoodsService orderGoodsService,
+                                    IGoodsService goodsService,
+                                    LocalMessageService localMessageService,
+                                    OrderStockSupport orderStockSupport,
+                                    SeckillInventoryConfirmSupport seckillInventoryConfirmSupport,
+                                    ObjectProvider<IPackageEntitlementIssueService> entitlementIssueServiceProvider) {
+        this(orderGoodsService, goodsService, localMessageService, orderStockSupport,
+                seckillInventoryConfirmSupport,
+                entitlementIssueServiceProvider == null ? null : entitlementIssueServiceProvider.getIfAvailable());
+    }
+
+    public PaymentPostActionSupport(IOrderGoodsService orderGoodsService,
+                                    IGoodsService goodsService,
+                                    LocalMessageService localMessageService,
+                                    OrderStockSupport orderStockSupport,
+                                    SeckillInventoryConfirmSupport seckillInventoryConfirmSupport) {
+        this(orderGoodsService, goodsService, localMessageService, orderStockSupport,
+                seckillInventoryConfirmSupport, (IPackageEntitlementIssueService) null);
+    }
+
+    PaymentPostActionSupport(IOrderGoodsService orderGoodsService,
+                             IGoodsService goodsService,
+                             LocalMessageService localMessageService,
+                             OrderStockSupport orderStockSupport,
+                             SeckillInventoryConfirmSupport seckillInventoryConfirmSupport,
+                             IPackageEntitlementIssueService packageEntitlementIssueService) {
+        this.orderGoodsService = orderGoodsService;
+        this.goodsService = goodsService;
+        this.localMessageService = localMessageService;
+        this.orderStockSupport = orderStockSupport;
+        this.seckillInventoryConfirmSupport = seckillInventoryConfirmSupport;
+        this.packageEntitlementIssueService = packageEntitlementIssueService;
+    }
 
     /**
      * 处理支付成功后的后置动作。
@@ -79,6 +117,10 @@ public class PaymentPostActionSupport implements LocalMessageHandler {
         validateOrderId(orderId);
         orderStockSupport.confirmFrozenStockByOrderId(orderId);
         seckillInventoryConfirmSupport.confirmPaidStock(orderId);
+        if (packageEntitlementIssueService != null) {
+            // 到店套餐权益异步幂等发放：若发券失败则抛出异常，交由本地消息表指数退避重试，保证最终一致性
+            packageEntitlementIssueService.issueForPaidOrder(orderId);
+        }
         updateVirtualSales(orderId);
     }
 

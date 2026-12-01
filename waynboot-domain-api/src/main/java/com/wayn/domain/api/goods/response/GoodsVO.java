@@ -139,5 +139,29 @@ public class GoodsVO extends ShopBaseEntity implements Serializable {
 
     private List<Long> goodsIdList;
 
+    /**
+     * 履约类型：0-普通实物商品 1-到店套餐券
+     */
+    private Integer fulfillmentType;
+
+    /**
+     * 到店套餐购买后有效天数
+     */
+    private Integer validDays;
+
+    /**
+     * 预约开始前允许取消截止分钟数
+     */
+    private Integer cancelDeadlineMinutes;
+
+    /**
+     * 到店迟到爽约宽限分钟数
+     */
+    private Integer noShowGraceMinutes;
+
+    /**
+     * 适用门店ID列表（逗号分隔，空表示全门店通用）
+     */
+    private String applicableStoreIds;
 
 }

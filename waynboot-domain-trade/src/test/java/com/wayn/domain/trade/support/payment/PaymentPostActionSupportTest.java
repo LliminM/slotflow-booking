@@ -1,5 +1,6 @@
 package com.wayn.domain.trade.support.payment;
 
+import com.wayn.domain.api.fulfillment.service.IPackageEntitlementIssueService;
 import com.wayn.domain.api.trade.entity.OrderGoods;
 import com.wayn.domain.trade.outbox.LocalMessageCreateCommand;
 import com.wayn.domain.trade.outbox.LocalMessageService;
@@ -95,5 +96,30 @@ class PaymentPostActionSupportTest {
         verify(orderStockSupport, never()).confirmFrozenStockByOrderId(org.mockito.ArgumentMatchers.anyLong());
         verify(goodsService, never()).updateVirtualSales(org.mockito.ArgumentMatchers.anyLong(),
                 org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    /**
+     * 验证支付后置本地消息会触发到店套餐权益异步幂等发放。
+     */
+    @Test
+    void localMessageHandlerTriggersPackageEntitlementIssuance() {
+        IOrderGoodsService orderGoodsService = mock(IOrderGoodsService.class);
+        IGoodsService goodsService = mock(IGoodsService.class);
+        LocalMessageService localMessageService = mock(LocalMessageService.class);
+        OrderStockSupport orderStockSupport = mock(OrderStockSupport.class);
+        SeckillInventoryConfirmSupport seckillInventoryConfirmSupport = mock(SeckillInventoryConfirmSupport.class);
+        IPackageEntitlementIssueService entitlementIssueService = mock(IPackageEntitlementIssueService.class);
+        PaymentPostActionSupport support = new PaymentPostActionSupport(orderGoodsService, goodsService,
+                localMessageService, orderStockSupport, seckillInventoryConfirmSupport, entitlementIssueService);
+        when(orderGoodsService.list(org.mockito.ArgumentMatchers.<Wrapper<OrderGoods>>any())).thenReturn(List.of());
+        LocalMessage message = new LocalMessage();
+        message.setTopic(LocalMessageTopics.ORDER_PAID_POST_ACTION);
+        message.setPayload("{\"orderId\":77}");
+
+        support.handle(message);
+
+        verify(orderStockSupport).confirmFrozenStockByOrderId(77L);
+        verify(seckillInventoryConfirmSupport).confirmPaidStock(77L);
+        verify(entitlementIssueService).issueForPaidOrder(77L);
     }
 }
