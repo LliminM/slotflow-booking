@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="SlotFlow Concurrency Benchmark Plan" enabled="true">
+      <stringProp name="TestPlan.comments">SlotFlow（刻约）三大并发压测实验：实验 A 动静分离读缓存 / 实验 B V1 vs V2 热门时段抢约 / 实验 C 重复扫码核销冲突</stringProp>
+      <boolProp name="TestPlan.functional_mode">false</boolProp>
+      <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
+      <boolProp name="TestPlan.serialize_threadgroups">true</boolProp>
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+        <collectionProp name="Arguments.arguments">
+          <elementProp name="MOBILE_HOST" elementType="Argument">
+            <stringProp name="Argument.name">MOBILE_HOST</stringProp>
+            <stringProp name="Argument.value">${__P(mobile.host,127.0.0.1)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="MOBILE_PORT" elementType="Argument">
+            <stringProp name="Argument.name">MOBILE_PORT</stringProp>
+            <stringProp name="Argument.value">${__P(mobile.port,82)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="ADMIN_HOST" elementType="Argument">
+            <stringProp name="Argument.name">ADMIN_HOST</stringProp>
+            <stringProp name="Argument.value">${__P(admin.host,127.0.0.1)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="ADMIN_PORT" elementType="Argument">
+            <stringProp name="Argument.name">ADMIN_PORT</stringProp>
+            <stringProp name="Argument.value">${__P(admin.port,81)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="STORE_ID" elementType="Argument">
+            <stringProp name="Argument.name">STORE_ID</stringProp>
+            <stringProp name="Argument.value">${__P(store.id,1)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="SLOT_ID" elementType="Argument">
+            <stringProp name="Argument.name">SLOT_ID</stringProp>
+            <stringProp name="Argument.value">${__P(slot.id,101)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="SLOT_DATE" elementType="Argument">
+            <stringProp name="Argument.name">SLOT_DATE</stringProp>
+            <stringProp name="Argument.value">${__P(slot.date,2026-12-05)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="RESERVE_MODE" elementType="Argument">
+            <stringProp name="Argument.name">RESERVE_MODE</stringProp>
+            <stringProp name="Argument.value">${__P(reserve.mode,V2_REDIS_LUA)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="CLERK_TOKEN" elementType="Argument">
+            <stringProp name="Argument.name">CLERK_TOKEN</stringProp>
+            <stringProp name="Argument.value">${__P(clerk.token,REPLACE_WITH_ADMIN_JWT)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+          <elementProp name="VERIFY_CODE" elementType="Argument">
+            <stringProp name="Argument.name">VERIFY_CODE</stringProp>
+            <stringProp name="Argument.value">${__P(verify.code,SF1234567890)}</stringProp>
+            <stringProp name="Argument.metadata">=</stringProp>
+          </elementProp>
+        </collectionProp>
+      </elementProp>
+    </TestPlan>
+    <hashTree>
+      <!-- 实验 A：热门门店分时段列表查询（动静分离缓存压测） -->
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Experiment A - Hot Store Slots Read (Cache + Pipeline)" enabled="true">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">20</stringProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">50</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">2</stringProp>
+      </ThreadGroup>
+      <hashTree>
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET /fulfillment/stores/${STORE_ID}/slots" enabled="true">
+          <stringProp name="HTTPSampler.domain">${MOBILE_HOST}</stringProp>
+          <stringProp name="HTTPSampler.port">${MOBILE_PORT}</stringProp>
+          <stringProp name="HTTPSampler.protocol">http</stringProp>
+          <stringProp name="HTTPSampler.path">/fulfillment/stores/${STORE_ID}/slots?date=${SLOT_DATE}</stringProp>
+          <stringProp name="HTTPSampler.method">GET</stringProp>
+          <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+
+      <!-- 实验 B：热门时段 300 并发预约（切换 -Jreserve.mode=V1_MYSQL_CAS / V2_REDIS_LUA 对比） -->
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Experiment B - Hot Slot Contention (V1 vs V2)" enabled="true">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">1</stringProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">300</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+      </ThreadGroup>
+      <hashTree>
+        <CSVDataSet guiclass="TestBeanGUI" testclass="CSVDataSet" testname="Entitlements CSV (token,entitlementId)" enabled="true">
+          <stringProp name="filename">entitlements.csv</stringProp>
+          <stringProp name="variableNames">USER_TOKEN,ENTITLEMENT_ID</stringProp>
+          <boolProp name="ignoreFirstLine">true</boolProp>
+          <stringProp name="delimiter">,</stringProp>
+          <boolProp name="recycle">false</boolProp>
+          <boolProp name="stopThread">true</boolProp>
+        </CSVDataSet>
+        <hashTree/>
+        <SyncTimer guiclass="TestBeanGUI" testclass="SyncTimer" testname="Synchronizing Timer (300 threads barrier)" enabled="true">
+          <intProp name="groupSize">300</intProp>
+          <longProp name="timeoutInMs">5000</longProp>
+        </SyncTimer>
+        <hashTree/>
+        <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Auth &amp; JSON Headers" enabled="true">
+          <collectionProp name="HeaderManager.headers">
+            <elementProp name="Authorization" elementType="Header">
+              <stringProp name="Header.name">Authorization</stringProp>
+              <stringProp name="Header.value">Bearer ${USER_TOKEN}</stringProp>
+            </elementProp>
+            <elementProp name="Content-Type" elementType="Header">
+              <stringProp name="Header.name">Content-Type</stringProp>
+              <stringProp name="Header.value">application/json</stringProp>
+            </elementProp>
+          </collectionProp>
+        </HeaderManager>
+        <hashTree/>
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST /fulfillment/reservations (${RESERVE_MODE})" enabled="true">
+          <boolProp name="HTTPSampler.postBodyRaw">true</boolProp>
+          <elementProp name="HTTPsampler.Arguments" elementType="Arguments">
+            <collectionProp name="Arguments.arguments">
+              <elementProp name="" elementType="HTTPArgument">
+                <boolProp name="HTTPArgument.always_encode">false</boolProp>
+                <stringProp name="Argument.value">{"entitlementId":${ENTITLEMENT_ID},"storeId":${STORE_ID},"slotId":${SLOT_ID},"mode":"${RESERVE_MODE}"}</stringProp>
+                <stringProp name="Argument.metadata">=</stringProp>
+              </elementProp>
+            </collectionProp>
+          </elementProp>
+          <stringProp name="HTTPSampler.domain">${MOBILE_HOST}</stringProp>
+          <stringProp name="HTTPSampler.port">${MOBILE_PORT}</stringProp>
+          <stringProp name="HTTPSampler.protocol">http</stringProp>
+          <stringProp name="HTTPSampler.path">/fulfillment/reservations</stringProp>
+          <stringProp name="HTTPSampler.method">POST</stringProp>
+          <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+
+      <!-- 实验 C：100 线程重复提交同一核销码（验证仅 1 条核销流水） -->
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Experiment C - 100 Threads Duplicate Verify" enabled="true">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">1</stringProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">100</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+      </ThreadGroup>
+      <hashTree>
+        <SyncTimer guiclass="TestBeanGUI" testclass="SyncTimer" testname="Synchronizing Timer (100 threads barrier)" enabled="true">
+          <intProp name="groupSize">100</intProp>
+          <longProp name="timeoutInMs">5000</longProp>
+        </SyncTimer>
+        <hashTree/>
+        <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Clerk Auth Header" enabled="true">
+          <collectionProp name="HeaderManager.headers">
+            <elementProp name="Authorization" elementType="Header">
+              <stringProp name="Header.name">Authorization</stringProp>
+              <stringProp name="Header.value">Bearer ${CLERK_TOKEN}</stringProp>
+            </elementProp>
+            <elementProp name="Content-Type" elementType="Header">
+              <stringProp name="Header.name">Content-Type</stringProp>
+              <stringProp name="Header.value">application/json</stringProp>
+            </elementProp>
+          </collectionProp>
+        </HeaderManager>
+        <hashTree/>
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST /shop/fulfillment/clerk/verify" enabled="true">
+          <boolProp name="HTTPSampler.postBodyRaw">true</boolProp>
+          <elementProp name="HTTPsampler.Arguments" elementType="Arguments">
+            <collectionProp name="Arguments.arguments">
+              <elementProp name="" elementType="HTTPArgument">
+                <boolProp name="HTTPArgument.always_encode">false</boolProp>
+                <stringProp name="Argument.value">{"verifyCode":"${VERIFY_CODE}","storeId":${STORE_ID},"remark":"jmeter-race-test"}</stringProp>
+                <stringProp name="Argument.metadata">=</stringProp>
+              </elementProp>
+            </collectionProp>
+          </elementProp>
+          <stringProp name="HTTPSampler.domain">${ADMIN_HOST}</stringProp>
+          <stringProp name="HTTPSampler.port">${ADMIN_PORT}</stringProp>
+          <stringProp name="HTTPSampler.protocol">http</stringProp>
+          <stringProp name="HTTPSampler.path">/shop/fulfillment/clerk/verify</stringProp>
+          <stringProp name="HTTPSampler.method">POST</stringProp>
+          <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>

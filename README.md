@@ -1,342 +1,204 @@
-# waynboot-mall
+# SlotFlow（刻约 / 时序履约）
 
-`waynboot-mall` 是一个基于 Spring Boot 3、Java 17 的 Maven 多模块商城后端项目，覆盖移动端商城、后台管理、消息消费、定时任务、Redis 和 Elasticsearch 等能力。项目当前重点围绕商品、订单、库存、支付、MQ、本地消息补偿和对账治理进行拆分，目标是让交易链路在高并发场景下更易维护、更可扩展。
+**SlotFlow** 是一个面向连锁品牌（餐饮 / 养生理疗 / 亲子乐园 / 宠物洗护等）的 **O2O 套餐券「在线购券 + 分时段到店预约 + 约满候补 + 门店扫码核销 + 随时退防资损 + 总部巡检对账」** 全链路高并发履约系统。
 
-## 技术栈
+项目基于 Spring Boot 3.5.14 + Java 17 多模块交易底座（`waynboot-mall`）进行深度重构与业务升级，完整覆盖 **顾客 H5 端 / 门店店员核销端 / 品牌总部后台** 三大角色真实业务闭环，并在分布式锁、多级缓存治理、高并发抢约、Outbox 可靠消息、防资损状态机与自动对账自愈上构建了可直接量化验收的工程实践。
 
-| 分类 | 技术 |
-| --- | --- |
-| 基础框架 | Spring Boot 3.1.4、Java 17 |
-| Web 与安全 | Spring MVC、后台 Spring Security + JWT、移动端 Sa-Token |
-| 数据访问 | MyBatis-Plus、MySQL、Druid |
-| 缓存 | Redis、Lettuce、Lua 脚本 |
-| 搜索 | Elasticsearch 7 |
-| 消息 | RabbitMQ、延迟消息、本地消息表 |
-| 定时任务 | Spring Scheduled |
-| 支付 | 微信支付、支付宝、易支付 |
-| 测试 | JUnit 5、Mockito、Spring Boot Test |
+---
 
-## 模块结构
+## 一、系统总体架构
+
+```mermaid
+flowchart TB
+    subgraph Clients["三大业务终端"]
+        C1["顾客 H5 / 小程序端<br/>(买券 / 附近门店 / 分时预约 / 候补 / 取消退款)"]
+        C2["门店店员核销端<br/>(门店隔离 / 扫码输码核销 / 今日排桌看板)"]
+        C3["品牌总部运营后台<br/>(套餐门店配置 / 批量放号 / 经营看板 / 异常补发对账)"]
+    end
+
+    subgraph Gateways["API 入口层"]
+        MAPI["waynboot-mobile-api (Sa-Token)"]
+        AAPI["waynboot-admin-api (Spring Security + JWT)"]
+    end
+
+    subgraph Domains["领域能力层"]
+        TRADE["waynboot-domain-trade<br/>订单 / 支付 / 退款 / Outbox 本地消息表"]
+        FULFILL["waynboot-domain-fulfillment<br/>门店排班 / 权益发券 / V1&V2 预约 / 候补 / 核销 / 防资损 / 对账"]
+        OTHER["goods / inventory / promotion / cart"]
+    end
+
+    subgraph Infra["高并发与一致性基础设施"]
+        REDIS["Redis + Redisson<br/>RLock WatchDog · BloomFilter · CacheGuard<br/>Lua 限流与预扣 · GEO+Pipeline · ZSet · HLL · BitMap"]
+        MYSQL["MySQL (InnoDB)<br/>条件更新 CAS · 唯一核销流水键 · Outbox 表 · ShedLock"]
+        MQ["RabbitMQ + Delay Exchange<br/>发券 · 提醒 · 开场前60m提醒 · 爽约检测 · 候补顺延转正"]
+        CONS["waynboot-message-consumer<br/>幂等消费模板 + 状态回查回调"]
+    end
+
+    C1 --> MAPI
+    C2 --> AAPI
+    C3 --> AAPI
+    MAPI --> TRADE
+    MAPI --> FULFILL
+    MAPI --> OTHER
+    AAPI --> TRADE
+    AAPI --> FULFILL
+    AAPI --> OTHER
+    FULFILL --> REDIS
+    FULFILL --> MYSQL
+    TRADE --> MYSQL
+    TRADE -- "Outbox Relay" --> MQ
+    MQ --> CONS
+    CONS -- "/callback/fulfillment/*" --> MAPI
+```
+
+---
+
+## 二、核心技术亮点（全面覆盖并超越常规点评类项目）
+
+| 维度 | SlotFlow 工程实现 | 关键代码入口 |
+| :--- | :--- | :--- |
+| **修复真实底座 Bug + Redisson** | 重构原有手写 `RedisLock` 存在的 4 大并发隐患（expire 单位混用、每锁新建线程池泄漏、ThreadLocal 泄漏、非计数可重入），迁移至 Redisson `RLock` + WatchDog 自动续期；修复 `CouponAcquireSupport` 事务包锁导致的并发超领问题 | [RedisLock.java](waynboot-data/waynboot-data-redis/src/main/java/com/wayn/data/redis/manager/RedisLock.java)<br/>[RedissonConfig.java](waynboot-data/waynboot-data-redis/src/main/java/com/wayn/data/redis/config/RedissonConfig.java)<br/>[CouponAcquireSupport.java](waynboot-domain-promotion/src/main/java/com/wayn/domain/promotion/support/CouponAcquireSupport.java) |
+| **缓存全套治理 + 动静分离** | 封装 `CacheGuardClient`：布隆过滤器 + 空值哨兵防穿透；互斥锁（门店档案）+ 逻辑过期异步重建（时段列表）防击穿；0~15% 随机 TTL 抖动防雪崩；时段静态信息与实时剩余名额彻底分离，由 Redis Pipeline 批量合并 | [CacheGuardClient.java](waynboot-data/waynboot-data-redis/src/main/java/com/wayn/data/redis/manager/CacheGuardClient.java)<br/>[StoreBrowseServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/StoreBrowseServiceImpl.java) |
+| **V1 vs V2 高并发预约演进** | 同接口支持 `V1_MYSQL_CAS`（基准版）与 `V2_REDIS_LUA`（高并发版）动态切换压测：双层 Lua 令牌桶防刷 + 单段 Lua 原子预占防超卖与同券重约 + DB 失败按 `requestId` 精确回滚 + Redis 宕机自动降级 `V2_FALLBACK_MYSQL` | [ReservationServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/ReservationServiceImpl.java)<br/>[SlotReservationRateLimiter.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/support/SlotReservationRateLimiter.java) |
+| **三方并发防资损状态机** | 统一收敛 `EntitlementStateMachine` 与 `ReservationStateMachine`；取消 / 核销 / 退款全部执行**权益级锁外置事务 + 双状态机 CAS + 唯一核销流水键 `VERIFY:{reservationId}`**；多权益订单退款按 `entitlementId` 升序加锁防死锁 | [ClerkVerificationServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/ClerkVerificationServiceImpl.java)<br/>[PackageRefundGuardServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/PackageRefundGuardServiceImpl.java)<br/>[ReservationLifecycleServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/ReservationLifecycleServiceImpl.java) |
+| **Redis 多数据结构实战** | `GEO + Pipeline` 附近有空位门店检索；`ZSet + Lua ZPOPMIN` 严格 FIFO 候补顺延转正（失效自动跳过、失竞原序放回）；`HyperLogLog` 门店单日与 N 日合并去重 UV；`BitMap` 顾客月度到店核销打卡 | [RedisCache.java](waynboot-data/waynboot-data-redis/src/main/java/com/wayn/data/redis/manager/RedisCache.java)<br/>[WaitlistServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/WaitlistServiceImpl.java) |
+| **Outbox + 延迟队列 + 消费回查** | 预约成功提醒、开场前 60m 提醒、超时爽约检测、取消/加号候补转正全部经由事务内 Outbox 落库 + RabbitMQ 延迟队列投递；消费端幂等并回查最新状态，彻底杜绝“已取消仍收提醒”脏消息 | [FulfillmentRabbitConfig.java](waynboot-message/waynboot-message-core/src/main/java/com/wayn/message/core/config/FulfillmentRabbitConfig.java)<br/>[FulfillmentNotifyServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/FulfillmentNotifyServiceImpl.java) |
+| **ShedLock 自动对账与补偿台** | `@SchedulerLock` 守护每小时 DB 有效预约账本对账 + 每 5 分钟 Redis 余量快照漂移校准 + 每日自动放号与过期清理；运营后台支持异常 Outbox 一键重投及人工触发对账审计 | [SlotReconciliationServiceImpl.java](waynboot-domain-fulfillment/src/main/java/com/wayn/domain/fulfillment/service/impl/SlotReconciliationServiceImpl.java)<br/>[FulfillmentGovernanceScheduledTask.java](waynboot-admin-api/src/main/java/com/wayn/admin/api/schedule/FulfillmentGovernanceScheduledTask.java)<br/>[AdminFulfillmentOpsController.java](waynboot-admin-api/src/main/java/com/wayn/admin/api/controller/fulfillment/AdminFulfillmentOpsController.java) |
+
+---
+
+## 三、三方并发防资损状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNUSED : 支付成功 Outbox 幂等发券
+    UNUSED --> WAITLISTED : 约满加入 Redis ZSet 候补
+    WAITLISTED --> UNUSED : 取消候补
+    WAITLISTED --> RESERVED : 释位/加号 ZPOPMIN 自动顺延转正
+    UNUSED --> RESERVED : V1/V2 分时段预约锁位
+    RESERVED --> UNUSED : 截止前取消释位 / 超时爽约释放
+    RESERVED --> VERIFIED : 店员扫码核销 (锁外置 + 双CAS + 唯一流水)
+    UNUSED --> REFUNDING : 申请退款 (升序多锁防死锁)
+    WAITLISTED --> REFUNDING : 申请退款 (自动移出候补)
+    RESERVED --> REFUNDING : 申请退款 (自动取消预约释位)
+    REFUNDING --> REFUNDED : 退款渠道确认成功
+    REFUNDING --> UNUSED : 退款驳回恢复
+    UNUSED --> EXPIRED : ShedLock 定时过期清理
+    VERIFIED --> [*] : 订单联动完成 + 解锁评价 + BitMap 打卡
+```
+
+---
+
+## 四、可复现压测对比与故障注入实测结果
+
+以下数据均由自动化测试套件 [FulfillmentConcurrencyBenchmarkTest.java](waynboot-domain-fulfillment/src/test/java/com/wayn/domain/fulfillment/benchmark/FulfillmentConcurrencyBenchmarkTest.java) 与 [FulfillmentFaultInjectionTest.java](waynboot-domain-fulfillment/src/test/java/com/wayn/domain/fulfillment/benchmark/FulfillmentFaultInjectionTest.java) 实跑采集，随时可通过 `mvn test` 一键复现（另附 [JMeter 压测计划](benchmark/slotflow-jmeter-plan.jmx)）。
+
+### 1. 实验 A：热门门店时段列表读缓存压测（32 线程 · 640 稳态请求 + 32 冷击穿 + 100 穿透攻击）
+
+| 方案 | 吞吐量 (QPS) | Avg 耗时 | P95 耗时 | P99 耗时 | MySQL 回源次数 | 非法 ID 穿透打库 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 无缓存直连 DB（基准） | 3,295.4 | 9.48 ms | 10.05 ms | 10.08 ms | 640 次 | 未防护 |
+| **动静分离缓存（布隆 + 互斥锁 + 逻辑过期 + Pipeline）** | **21,841.2 (6.6x)** | **1.43 ms (-84.9%)** | **4.22 ms (-58.0%)** | **6.19 ms (-38.6%)** | **2 次 (-99.7%)** | **0 次（100/100 拦截）** |
+
+### 2. 实验 B：热门时段高并发抢约压测（20 个名额 vs 300 独立有效权益，64 线程同时冲锋）
+
+| 并发方案 | 成功预约 / 最终已约 | 超卖数 | MySQL 行锁写尝试 | 吞吐量 (QPS) | Avg 耗时 | P95 耗时 | P99 耗时 |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `V1_MYSQL_CAS`（直连 DB 条件更新） | 20 / 20 | 0 | 300 次 | 395.3 | 144.45 ms | 294.44 ms | 314.67 ms |
+| **`V2_REDIS_LUA`（令牌桶 + Lua 原子预占）** | **20 / 20** | **0** | **20 次 (-93.3%)** | **5,382.6 (13.6x)** | **2.86 ms (-98.0%)** | **13.08 ms (-95.6%)** | **47.94 ms (-84.8%)** |
+
+> 补充验证：同一张套餐权益 50 并发抢约同一时段，严格仅成功 **1 次**，其余 49 次失败事务与 Redis 预扣名额均精确回滚（`dbBooked=1, redisRemain=19`）。
+
+### 3. 实验 C：高并发冲突与零资损压测
+
+| 冲突场景 | 并发规模 | 验证结论 |
+| :--- | :--- | :--- |
+| **C1：重复扫码核销** | 100 线程同时提交同一核销码 | **1 次成功 / 99 次拦截**，仅落 **1 条** `VERIFY:{reservationId}` 流水，`P99 = 6.26ms` |
+| **C2：取消预约 vs 店员核销** | 20 轮双线程同毫秒竞态 | **20/20 严格二选一**，状态/名额/流水 **0 次不一致** |
+| **C3：订单退款 vs 店员核销** | 20 轮双线程同毫秒竞态 | **20/20 严格二选一**，杜绝“既退款又核销”，**0 资损** |
+| **C4：重复点击取消预约** | 50 线程并发重复取消 | 门店名额仅释放 **1 次**（绝不减负），候补转正 Outbox 仅写入 **1 条** |
+
+### 4. 三大典型生产故障注入与自愈演练
+
+| 故障注入场景 | 注入方式 | 自愈与验收结果 |
+| :--- | :--- | :--- |
+| **故障 1：MQ 重复投递 / 人工重投** | 20 并发重投发券消息；对已取消/退款中预约重投提醒；1 空位重投 5 次候补转正 | 发券由 `(order_goods_id, item_seq)` 唯一键严格落库 2 张；脏提醒 **2/2 拦截**；候补仅转正 1 人，第 2 人原序放回 ZSet |
+| **故障 2：RabbitMQ 宕机** | 断开 MQ 后执行取消预约，触发 Relay 失败后恢复 MQ | 业务照常提交并落 2 条 Outbox；宕机期标记 `RETRY`；MQ 恢复后 Relay 自动补发并完成顺延候补转正 |
+| **故障 3：Redis 宕机 + 数据漂移** | Lua 抛出连接异常发起 80 并发预约（10 名额）；随后注入 DB/Redis 漂移 | 自动平滑降级 `V2_FALLBACK_MYSQL` 成功预约 **10/10 零超卖**；恢复后对账任务自动修复 DB（`8 -> 10`）与 Redis（`99 -> 0`）并落审计日志 |
+
+---
+
+## 五、模块结构
 
 ```text
-waynboot-mall
-├── waynboot-admin-api              后台管理接口
-├── waynboot-mobile-api             H5 / 移动端接口
-├── waynboot-common                 通用配置、切面、策略接口、通用模型和基础设施
-├── waynboot-domain-api             跨领域契约：实体、Mapper、Service 接口、VO、枚举
-├── waynboot-domain-trade           订单、支付编排、状态机、本地消息、对账
-├── waynboot-domain-inventory       库存冻结、库存流水、Redis 库存快照、库存对账
-├── waynboot-domain-goods           商品、SKU、类目、搜索与 ES 同步
-├── waynboot-domain-cart            购物车读写与选中商品聚合
-├── waynboot-domain-promotion       优惠券、营销位和 Diamond 策略实现
-├── waynboot-payment-channel        微信、支付宝、易支付的支付 / 退款渠道适配
+SlotFlow
+├── waynboot-admin-api              门店店员核销端 + 品牌总部后台接口 + ShedLock 定时治理任务
+├── waynboot-mobile-api             顾客 H5 端接口（Sa-Token）+ MQ 履约回调入口
+├── waynboot-domain-api             跨领域契约（实体 / Mapper / Service 接口 / VO / 枚举）
+├── waynboot-domain-fulfillment     SlotFlow 核心履约领域（门店/时段/权益/预约/候补/核销/防资损/看板/对账）
+├── waynboot-domain-trade           订单 / 支付 / 退款 / Outbox 本地消息中继与补偿
+├── waynboot-domain-goods           商品与到店套餐配置扩展
+├── waynboot-domain-inventory       库存冻结与对账
+├── waynboot-domain-promotion       优惠券（已修复并发事务锁顺序）/ 秒杀 / 营销
+├── waynboot-domain-cart            购物车
 ├── waynboot-data
-│   ├── waynboot-data-redis         Redis 访问与缓存工具
-│   └── waynboot-data-elastic       Elasticsearch 访问能力
+│   ├── waynboot-data-redis         Redisson 分布式锁 / CacheGuardClient / Lua / GEO / ZSet / HLL / BitMap
+│   └── waynboot-data-elastic       Elasticsearch 检索
 ├── waynboot-message
-│   ├── waynboot-message-core       RabbitMQ 队列、交换机、绑定配置
-│   └── waynboot-message-consumer   MQ 消费者
-├── waynboot-util                   通用工具、异常、枚举、常量
-├── db-init                         数据库初始化和增量治理 SQL
-├── redis / rabbitmq / es / nginx   中间件配置
-└── docker-compose*.yml             本地或服务器编排脚本
+│   ├── waynboot-message-core       RabbitMQ 交换机/队列/延迟队列配置（含履约拓扑）
+│   └── waynboot-message-consumer   4 个履约幂等消费者 + 交易消费者
+├── waynboot-payment-channel        微信 / 支付宝 / 易支付渠道适配
+├── db-init/fulfillment_booking.sql SlotFlow 8 张核心履约表 + 演示门店与排班种子数据
+└── benchmark/                      JMeter 压测脚本与压测执行说明
 ```
 
-## 架构分层
+---
 
-项目采用入口层、编排层、领域能力层、异步一致性层和治理层分层设计。
+## 六、核心 API 速览
 
-```text
-Controller 入口层
-  -> 参数校验、权限判断、日志记录、VO 返回封装
+### 顾客端（`waynboot-mobile-api`）
+- `GET /fulfillment/stores/nearby`：附近有空位门店检索（`Redis GEO + Pipeline`）
+- `GET /fulfillment/stores/{storeId}/slots`：门店分时段余量查询（动静分离缓存 + `HyperLogLog` UV）
+- `GET /fulfillment/entitlements/my`：我的套餐卡包（聚合预约与核销码状态）
+- `GET /fulfillment/entitlements/checkin/monthly`：月度到店核销打卡统计（`Redis BitMap`）
+- `POST /fulfillment/reservations`：创建分时段预约（支持 `mode=V1_MYSQL_CAS | V2_REDIS_LUA`）
+- `POST /fulfillment/reservations/{id}/cancel`：自主取消预约并释放名额（触发候补顺延）
+- `POST /fulfillment/waitlist/join` / `POST /fulfillment/waitlist/{id}/cancel` / `GET /fulfillment/waitlist/my`：约满候补排队与实时顺位查询
 
-Service / Support 编排层
-  -> 下单责任链、支付回调、订单状态流转、补偿入口
+### 门店店员核销端（`waynboot-admin-api`）
+- `POST /shop/fulfillment/clerk/verify`：扫码 / 输码核销（强制 `sys_user.store_id` 门店隔离 + 四重防错）
+- `GET /shop/fulfillment/clerk/board`：门店今日分时段预约与核销进度看板
+- `GET /shop/fulfillment/clerk/flows`：门店核销流水查询
 
-领域能力层
-  -> 商品、购物车、订单、库存、优惠券、支付流水、订单状态日志
+### 品牌总部运营与治理后台（`waynboot-admin-api`）
+- `GET/POST/PUT/DELETE /shop/fulfillment/stores/**`：门店 CRUD、停营业与 GEO / 布隆 / 缓存预热
+- `POST /shop/fulfillment/slots/templates` / `release` / `adjust`：排班模板维护、按工作日/周末批量放号、临时加减号（加号自动触发候补转正）
+- `GET /shop/fulfillment/dashboard/overview`：总部履约经营看板（`HyperLogLog` UV、核销率、爽约率、热门套餐排行、黄金时段满载预警）
+- `GET/POST /shop/fulfillment/ops/**`：异常 Outbox 检索与一键重投、人工触发 DB/Redis 名额对账与审计日志查询
 
-异步一致性层
-  -> 本地消息表、MQ relay、消费者模板、补偿重试
+---
 
-治理层
-  -> Redis 削峰、库存对账、支付对账、补偿后台、Spring Scheduled 定时任务
-```
-
-入口模块不直接承载核心业务逻辑。`admin-api` 和 `mobile-api` 主要负责接口适配；交易、库存、商品、购物车、营销等实现分别收敛在 `waynboot-domain-*` 模块。`waynboot-domain-api` 只放跨领域契约，`waynboot-common` 保留通用配置、切面、策略接口、通用模型和基础设施。
-
-## 核心业务能力
-
-### 移动端鉴权
-
-`waynboot-mobile-api` 已从 Spring Security + JWT 切换为 Sa-Token，后台 `waynboot-admin-api` 仍保留 Spring Security + JWT。这样可以减少移动端入口层的过滤链复杂度，同时避免影响后台已有的 `@PreAuthorize` 权限体系。
-
-移动端鉴权约定：
-
-- 登录接口仍返回 token 字符串，前端请求头仍使用 `Authorization`。
-- 兼容 `Authorization: <token>` 和 `Authorization: Bearer <token>` 两种格式。
-- Sa-Token 登录态和用户快照写入 Redis Session，业务代码通过 `MobileSecurityUtils` 获取当前登录用户。
-- 移动端未登录、鉴权失败由 `MobileSaTokenExceptionHandler` 统一返回业务错误码。
-
-关键代码入口：
-
-```text
-MobileSaTokenConfiguration        Sa-Token 参数、白名单和跨域配置
-MobileAuthorizationHeaderFilter   Authorization 请求头兼容处理
-MobileSaTokenExceptionHandler     移动端 Sa-Token 异常处理
-LoginService                      登录、写入 Sa-Token Session、刷新登录信息
-MobileSecurityUtils               当前用户读取、密码加密和登录快照刷新
-```
-
-### 商品与购物车
-
-- 商品后台维护商品、SKU、规格、属性、类目、库存等基础数据。
-- 移动端商品详情支持聚合查询和 Redis 缓存。
-- 商品写入、库存变更、虚拟销量变更后主动删除商品详情缓存，避免详情页展示旧库存。
-- 购物车聚合商品、SKU、优惠券和价格信息，接口返回使用明确 VO，不直接暴露数据库实体。
-
-### 订单链路
-
-下单链路按责任链和领域支撑服务拆分，核心步骤包括：
-
-```text
-用户下单
--> 参数与购物车校验
--> Redis Lua 库存预占
--> MySQL 条件冻结库存
--> 写订单主表和订单明细
--> 写本地消息表
--> MQ / 本地处理器异步执行后置动作
-```
-
-订单状态统一由 `OrderStateTransitionSupport` 管理，支付、取消、发货、退款、确认收货等入口都必须校验状态流转，并通过数据库当前状态条件更新避免并发覆盖。
-
-### 秒杀链路
-
-秒杀功能采用“漏斗过滤 + Redis 原子扣减 + 本地消息可靠投递 + MQ 异步落单 + 60 秒延迟关单”的链路设计。订单仍统一落到 `shop_order` 和 `shop_order_goods`，秒杀活动信息通过 `shop_order_activity_relation` 按订单商品粒度关联，避免维护独立秒杀订单表。
-
-核心流程：
-
-```text
-活动发布和库存预热
--> 移动端领取短期秒杀 token
--> SKU 级限流和用户级限流
--> Redis Lua 校验 token / 重复购买 / 活动库存
--> 写本地消息表，可靠投递秒杀下单 MQ
--> 消费者异步创建统一订单
--> 发送 60 秒延迟消息
--> 未支付自动关单并释放普通库存 + 活动冻结库存
--> 支付成功确认普通冻结库存 + 活动冻结库存
-```
-
-后台管理端提供秒杀活动维护、发布、下架和预热接口；H5 前台提供秒杀会场、活动详情、抢购提交和结果轮询。详细前后台改造和维护规则见 [ONBOARDING.md](./ONBOARDING.md) 的“秒杀功能链路”章节。
-
-### 库存一致性
-
-库存模型采用可售库存和冻结库存两态为主：
-
-```text
-number       可售库存
-lockedStock  冻结库存
-```
-
-库存变化规则：
-
-```text
-下单冻结：number - n，lockedStock + n
-支付确认：lockedStock - n
-超时取消：number + n，lockedStock - n
-退款回补：number + n
-```
-
-设计原则：
-
-- Redis Lua 只做入口削峰和热点 SKU 并发闸门。
-- MySQL 条件更新负责最终一致性，避免超卖。
-- 库存流水通过唯一 `flowKey` 保证本地消息重试下的库存副作用幂等。
-- `InventoryReconciliationService` 可根据库存流水推导冻结库存，识别并修复 `lockedStock` 差异。
-- 热点 SKU 可通过 Redis 库存快照和分桶 Key 降低单 Key 竞争。
-
-### 支付与对账
-
-支付回调支持微信、支付宝和易支付。回调处理原则：
-
-- 验签通过后才能进入业务处理。
-- 订单状态更新必须带当前状态条件。
-- 第三方支付流水通过 `shop_payment_flow.flow_key` 做唯一约束。
-- 重复回调按幂等成功返回。
-- 支付成功后的库存确认、虚拟销量等后置动作通过本地消息异步处理。
-
-支付对账能力包括：
-
-- 支付流水 vs 订单状态 / 订单金额。
-- 渠道账单 vs 内部支付流水。
-- 退款流水 vs 订单退款金额。
-- Spring Scheduled 提供日终对账入口。
-
-### 本地消息与补偿
-
-本地消息表用于解决“业务事务提交成功，但 MQ 投递失败”问题。
-
-```text
-业务事务内写业务数据 + local_message
--> Relay 扫描 INIT 消息
--> 投递 RabbitMQ 或执行本地处理器
--> 成功标记 SENT
--> 失败指数退避重试
--> 超过最大次数进入 FAILED
--> 后台人工重投或定时补偿
-```
-
-补偿治理能力：
-
-- `LocalMessageService` 负责消息创建、查询、成功标记、失败重试。
-- `LocalMessageFailureClassifier` 负责失败原因分类。
-- `LocalMessageCompensationLogService` 记录失败、死信和人工重投日志。
-- `TradeOpsController` 提供失败消息查询、指标查看和人工重投接口。
-
-### 后台首页统计
-
-管理后台首页统计由 `DashboardController` 提供，统一挂载在 `/shop/dashboard` 下，覆盖核心指标、销售趋势、支付渠道、热销商品、库存预警、会员趋势和最近动态。统计口径集中在 `DashboardService`，前端 `waynboot-admin/src/views/dashboard` 只负责展示，不再维护写死数据。
-
-详细统计逻辑、接口口径和前端联动说明见 [ONBOARDING.md](./ONBOARDING.md) 的“后台首页统计逻辑”章节。
-
-## 定时任务
-
-定时任务采用 Spring `@Scheduled` 实现，运行在 `waynboot-admin-api` 进程内，与管理端 `TradeOpsController` 共用同一份依赖。任务实现位于 `waynboot-admin-api` 的 `com.wayn.admin.api.schedule.TradeGovernanceScheduledTask`：
-
-```text
-refreshStockSnapshot         刷新 Redis 库存快照，支持热点 SKU 分桶（默认每 5 分钟）
-reconcileInventory           库存流水对账，可受控自动修复 lockedStock（默认每小时整点）
-reconcilePaymentDaily        支付日终对账（默认每日 02:00）
-```
-
-调度周期、批量大小和是否开启自动修复通过 `application.yml` 中的 `wayn.schedule.trade.*` 节点调整：
-
-```yaml
-wayn:
-  schedule:
-    trade:
-      stock-snapshot:
-        cron: 0 */5 * * * *
-        limit: 500
-        bucket-count: 1
-      inventory-reconcile:
-        cron: 0 0 * * * *
-        limit: 500
-        repair: true
-      payment-reconcile:
-        cron: 0 0 2 * * *
-```
-
-## 数据库脚本
-
-核心脚本位于 `db-init`：
-
-```text
-wayn_shop_*.sql                  基础商城库表和初始化数据
-inventory_stock.sql              冻结库存字段和库存流水表
-local_message.sql                本地消息表和补偿日志表
-order_status_log.sql             订单状态日志表
-payment_flow.sql                 支付流水、渠道账单、退款流水表
-seckill.sql                      秒杀活动、活动 SKU、订单活动关联和后台菜单权限
-```
-
-SQL 文件保留为数据库结构演进入口，提交前需要结合目标环境执行顺序和幂等性确认。
-
-## 本地开发
+## 七、快速运行与验证
 
 ### 环境要求
+- JDK 17（Maven 3.9+）
+- 运行全链路 HTTP 服务时需 MySQL 8、Redis 6+、RabbitMQ（带 `rabbitmq_delayed_message_exchange` 插件）
 
-- JDK 17
-- Maven 3.8+
-- MySQL 8+
-- Redis 6+
-- RabbitMQ 3+
-- Elasticsearch 7
-
-### 构建与测试
+### 一键编译并执行全量单元测试 + 并发压测 + 故障注入验收
 
 ```bash
-mvn clean package
-mvn test
+# macOS (Homebrew OpenJDK 17)
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home mvn test
+
+# 或仅运行 Phase 7 并发压测与故障注入套件
+JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+  mvn -pl waynboot-domain-fulfillment -am test \
+  -Dtest=FulfillmentConcurrencyBenchmarkTest,FulfillmentFaultInjectionTest \
+  -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-如需使用本地 Maven 仓库目录：
-
+### 数据库初始化
+在原有 `waynboot-mall` 基础库上追加执行：
 ```bash
-mvn "-Dmaven.repo.local=.m2/repository" test
+mysql -u root -p waynboot_mall < db-init/fulfillment_booking.sql
 ```
-
-### 启动服务
-
-```bash
-mvn -pl waynboot-admin-api spring-boot:run
-mvn -pl waynboot-mobile-api spring-boot:run
-mvn -pl waynboot-message/waynboot-message-consumer spring-boot:run
-```
-
-也可以用 IDE 分别启动对应模块的 `*Application`。
-
-### 中间件
-
-仓库提供 Docker Compose 编排文件：
-
-```bash
-docker-compose up -d
-```
-
-如果需要同时启动 Elasticsearch、RabbitMQ、Redis 和 MySQL，可根据本地环境选择 `docker-compose-es7-rabbitmq-redis-mysql.yml`。
-
-## 开发规范
-
-- 所有源码、XML、Markdown 使用 UTF-8。
-- Controller 只做参数校验、权限、日志和 VO 返回封装，不写核心业务逻辑。
-- API 返回优先使用明确的 `VO` / `ResVO`，不要用裸 `Map<String, Object>` 承载复杂结构。
-- 交易、库存、支付、补偿、幂等逻辑必须补齐类注释、方法注释和关键分支注释。
-- 涉及 MyBatis-Plus Lambda Wrapper 的纯单元测试，需要初始化实体 `TableInfo` 缓存。
-- 默认不提交 `application*.yml`、`application*.yaml`、`application*.properties` 等本地配置文件。
-
-## 推荐阅读代码入口
-
-```text
-OrderStockSupport                 库存冻结、确认、释放、退款回补
-RedisStockPreDeductSupport         Redis Lua 库存预占
-RedisStockSnapshotSupport          Redis 库存快照预热和分桶
-OrderStateTransitionSupport        订单状态机
-PaymentCallbackSupport             支付回调统一处理
-PaymentReconciliationService       支付、渠道账单、退款对账
-LocalMessageService                本地消息状态流转
-LocalMessageRelaySupport           本地消息投递和本地处理器分发
-TradeOpsController                 后台交易治理接口
-TradeGovernanceScheduledTask       交易治理定时任务（Spring Scheduled）
-DashboardController                后台首页统计接口
-DashboardService                   后台首页统计口径和 VO 组装
-AdminOrderMapper                   订单管理查询和热销商品聚合查询
-SeckillController                  移动端秒杀活动、token、提交和结果轮询接口
-SeckillOrderSubmitSupport          秒杀漏斗过滤和下单消息写入
-SeckillOrderCreateSupport          秒杀异步落单和延迟关单消息发送
-SeckillInventoryReleaseSupport     秒杀超时未支付活动库存释放
-SeckillInventoryConfirmSupport     秒杀支付成功活动库存确认
-```
-
-主要代码位置：
-
-```text
-waynboot-domain-trade/src/main/java/com/wayn/domain/trade/support/order
-waynboot-domain-trade/src/main/java/com/wayn/domain/trade/support/payment
-waynboot-domain-trade/src/main/java/com/wayn/domain/trade/outbox
-waynboot-domain-inventory/src/main/java/com/wayn/domain/inventory/support
-waynboot-domain-inventory/src/main/java/com/wayn/domain/inventory/service
-```
-
-## 前端项目
-
-- H5 商城前端：`waynboot-mobile`
-- 管理后台前端：`waynboot-admin`
-
-后端项目只提供 API 和治理能力，前端启动和部署请参考对应前端仓库。
-
-## 许可
-
-本项目遵循仓库中的 `LICENSE`。
