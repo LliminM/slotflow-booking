@@ -3,6 +3,7 @@ package com.wayn.mobile.api.controller.goods;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.wayn.common.base.controller.BaseController;
+import com.wayn.domain.api.fulfillment.service.IPackageRefundGuardService;
 import com.wayn.domain.api.goods.entity.Comment;
 import com.wayn.domain.api.goods.service.ICommentService;
 import com.wayn.domain.api.goods.response.CommentTagNumVO;
@@ -30,6 +31,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class CommentController extends BaseController {
 
     private ICommentService iCommentService;
+    private IPackageRefundGuardService packageRefundGuardService;
 
     /**
      * 商品评论列表
@@ -56,7 +58,11 @@ public class CommentController extends BaseController {
      */
     @PostMapping
     public R<Boolean> addComment(@Valid @RequestBody CommentVO commentVO) {
-        commentVO.setUserId(MobileSecurityUtils.getUserId());
+        Long userId = MobileSecurityUtils.getUserId();
+        commentVO.setUserId(userId);
+        // 到店套餐商品必须完成到店核销（VERIFIED）后方可评价
+        packageRefundGuardService.ensurePackageVerifiedForComment(
+                userId, commentVO.getOrderGoodsId(), commentVO.getValueId());
         log.info("新增商品评论开始, userId={}, goodsId={}", commentVO.getUserId(), commentVO.getValueId());
         Boolean saved = iCommentService.saveComment(commentVO);
         log.info("新增商品评论完成, userId={}, goodsId={}, result={}", commentVO.getUserId(), commentVO.getValueId(), saved);

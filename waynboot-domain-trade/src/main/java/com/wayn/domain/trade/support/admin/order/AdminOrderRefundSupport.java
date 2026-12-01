@@ -2,6 +2,7 @@ package com.wayn.domain.trade.support.admin.order;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.wayn.domain.api.fulfillment.service.IPackageRefundGuardService;
 import com.wayn.domain.api.trade.entity.Order;
 import com.wayn.domain.api.trade.entity.OrderGoods;
 import com.wayn.domain.api.trade.enums.OrderStatusChangeTypeEnum;
@@ -19,9 +20,10 @@ import com.wayn.util.enums.OrderStatusEnum;
 import com.wayn.util.enums.RefundStatusEnum;
 import com.wayn.util.enums.ReturnCodeEnum;
 import com.wayn.util.exception.BusinessException;
-import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
@@ -39,7 +41,6 @@ import java.util.List;
  */
 @Slf4j
 @Service
-@AllArgsConstructor
 public class AdminOrderRefundSupport {
 
     private final AdminOrderMapper adminOrderMapper;
@@ -49,6 +50,51 @@ public class AdminOrderRefundSupport {
     private final PlatformTransactionManager platformTransactionManager;
     private final OrderStateTransitionSupport orderStateTransitionSupport;
     private final OrderStatusLogService orderStatusLogService;
+    private final IPackageRefundGuardService packageRefundGuardService;
+
+    @Autowired
+    public AdminOrderRefundSupport(AdminOrderMapper adminOrderMapper,
+                                   IOrderGoodsService orderGoodsService,
+                                   OrderStockSupport orderStockSupport,
+                                   RefundContext refundContext,
+                                   PlatformTransactionManager platformTransactionManager,
+                                   OrderStateTransitionSupport orderStateTransitionSupport,
+                                   OrderStatusLogService orderStatusLogService,
+                                   ObjectProvider<IPackageRefundGuardService> refundGuardProvider) {
+        this(adminOrderMapper, orderGoodsService, orderStockSupport, refundContext,
+                platformTransactionManager, orderStateTransitionSupport, orderStatusLogService,
+                refundGuardProvider == null ? null : refundGuardProvider.getIfAvailable());
+    }
+
+    public AdminOrderRefundSupport(AdminOrderMapper adminOrderMapper,
+                                   IOrderGoodsService orderGoodsService,
+                                   OrderStockSupport orderStockSupport,
+                                   RefundContext refundContext,
+                                   PlatformTransactionManager platformTransactionManager,
+                                   OrderStateTransitionSupport orderStateTransitionSupport,
+                                   OrderStatusLogService orderStatusLogService) {
+        this(adminOrderMapper, orderGoodsService, orderStockSupport, refundContext,
+                platformTransactionManager, orderStateTransitionSupport, orderStatusLogService,
+                (IPackageRefundGuardService) null);
+    }
+
+    AdminOrderRefundSupport(AdminOrderMapper adminOrderMapper,
+                            IOrderGoodsService orderGoodsService,
+                            OrderStockSupport orderStockSupport,
+                            RefundContext refundContext,
+                            PlatformTransactionManager platformTransactionManager,
+                            OrderStateTransitionSupport orderStateTransitionSupport,
+                            OrderStatusLogService orderStatusLogService,
+                            IPackageRefundGuardService packageRefundGuardService) {
+        this.adminOrderMapper = adminOrderMapper;
+        this.orderGoodsService = orderGoodsService;
+        this.orderStockSupport = orderStockSupport;
+        this.refundContext = refundContext;
+        this.platformTransactionManager = platformTransactionManager;
+        this.orderStateTransitionSupport = orderStateTransitionSupport;
+        this.orderStatusLogService = orderStatusLogService;
+        this.packageRefundGuardService = packageRefundGuardService;
+    }
 
     /**
      * 执行管理端订单退款。
@@ -155,6 +201,9 @@ public class AdminOrderRefundSupport {
         }
         recordRefundStatusLog(order, execution);
         restoreStockWhenRefundSucceeded(orderGoodsList, execution);
+        if (execution.success() && packageRefundGuardService != null) {
+            packageRefundGuardService.completeRefundForOrder(order.getId());
+        }
     }
 
     /**

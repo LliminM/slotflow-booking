@@ -2,6 +2,7 @@ package com.wayn.domain.trade.support.order;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.wayn.domain.api.fulfillment.service.IPackageRefundGuardService;
 import com.wayn.domain.api.trade.entity.Order;
 import com.wayn.domain.api.trade.entity.OrderGoods;
 import com.wayn.domain.api.trade.enums.OrderStatusChangeTypeEnum;
@@ -12,7 +13,8 @@ import com.wayn.domain.api.trade.service.OrderStatusLogService;
 import com.wayn.util.enums.OrderStatusEnum;
 import com.wayn.util.enums.ReturnCodeEnum;
 import com.wayn.util.exception.BusinessException;
-import lombok.AllArgsConstructor;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,7 +27,6 @@ import java.util.function.Consumer;
  * 封装退款、取消、删除、确认收货等状态流转入口，保证状态判断和副作用集中维护。
  */
 @Service
-@AllArgsConstructor
 public class OrderLifecycleSupport {
 
     private final OrderMapper orderMapper;
@@ -34,9 +35,50 @@ public class OrderLifecycleSupport {
     private final OrderCancellationSupport orderCancellationSupport;
     private final OrderStateTransitionSupport orderStateTransitionSupport;
     private final OrderStatusLogService orderStatusLogService;
+    private final IPackageRefundGuardService packageRefundGuardService;
+
+    @Autowired
+    public OrderLifecycleSupport(OrderMapper orderMapper,
+                                 IOrderGoodsService orderGoodsService,
+                                 OrderValidationSupport orderValidationSupport,
+                                 OrderCancellationSupport orderCancellationSupport,
+                                 OrderStateTransitionSupport orderStateTransitionSupport,
+                                 OrderStatusLogService orderStatusLogService,
+                                 ObjectProvider<IPackageRefundGuardService> refundGuardProvider) {
+        this(orderMapper, orderGoodsService, orderValidationSupport, orderCancellationSupport,
+                orderStateTransitionSupport, orderStatusLogService,
+                refundGuardProvider == null ? null : refundGuardProvider.getIfAvailable());
+    }
+
+    public OrderLifecycleSupport(OrderMapper orderMapper,
+                                 IOrderGoodsService orderGoodsService,
+                                 OrderValidationSupport orderValidationSupport,
+                                 OrderCancellationSupport orderCancellationSupport,
+                                 OrderStateTransitionSupport orderStateTransitionSupport,
+                                 OrderStatusLogService orderStatusLogService) {
+        this(orderMapper, orderGoodsService, orderValidationSupport, orderCancellationSupport,
+                orderStateTransitionSupport, orderStatusLogService, (IPackageRefundGuardService) null);
+    }
+
+    OrderLifecycleSupport(OrderMapper orderMapper,
+                          IOrderGoodsService orderGoodsService,
+                          OrderValidationSupport orderValidationSupport,
+                          OrderCancellationSupport orderCancellationSupport,
+                          OrderStateTransitionSupport orderStateTransitionSupport,
+                          OrderStatusLogService orderStatusLogService,
+                          IPackageRefundGuardService packageRefundGuardService) {
+        this.orderMapper = orderMapper;
+        this.orderGoodsService = orderGoodsService;
+        this.orderValidationSupport = orderValidationSupport;
+        this.orderCancellationSupport = orderCancellationSupport;
+        this.orderStateTransitionSupport = orderStateTransitionSupport;
+        this.orderStatusLogService = orderStatusLogService;
+        this.packageRefundGuardService = packageRefundGuardService;
+    }
 
     /**
      * 用户发起退款申请。
+     * 若订单包含到店套餐权益，先通过防资损守卫拦截已核销订单、联动释位并锁定权益为 REFUNDING。
      *
      * @param orderId 订单 ID
      */
@@ -45,6 +87,9 @@ public class OrderLifecycleSupport {
         orderValidationSupport.ensureRefundable(order);
         orderStateTransitionSupport.validateTransition(order.getOrderStatus(), OrderStatusEnum.STATUS_REFUND,
                 ReturnCodeEnum.ORDER_CANNOT_REFUND_ERROR);
+        if (packageRefundGuardService != null) {
+            packageRefundGuardService.lockAndPrepareRefundForOrder(orderId);
+        }
         executeStatusTransition(order, OrderStatusEnum.STATUS_REFUND, OrderStatusChangeTypeEnum.USER_REFUND,
                 "USER", "用户申请退款", wrapper -> wrapper.set(Order::getRefundStatus, 1));
     }
